@@ -189,7 +189,7 @@ jobs:
       # publishPlugin; Marketplace rejects a version it already holds, so the worst case is a red
       # rerun, never a duplicate or a missing asset.
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v2
         with:
           files: ${{ env.RELEASE_ASSET }}
           generate_release_notes: true
