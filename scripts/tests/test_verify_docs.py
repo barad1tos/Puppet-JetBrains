@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Behavioural tests for the release docs metadata checks in scripts/verify_docs."""
 
 from __future__ import annotations
@@ -13,10 +12,10 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from verify_docs import changelog, gradle_properties, plugin_xml  # noqa: E402
-from verify_docs.release_metadata import check_release_metadata  # noqa: E402
-from verify_docs.report import Report  # noqa: E402
-from verify_docs.visible_traces import check_visible_traces  # noqa: E402
+from verify_docs import changelog, gradle_properties, plugin_xml
+from verify_docs.release_metadata import check_release_metadata
+from verify_docs.report import Report
+from verify_docs.visible_traces import check_visible_traces
 
 CHANGELOG = textwrap.dedent(
     """\
@@ -74,7 +73,8 @@ class VerifyDocsTest(unittest.TestCase):
             check_visible_traces(report)
         return report
 
-    def messages(self, report: Report) -> list[str]:
+    @staticmethod
+    def messages(report: Report) -> list[str]:
         return [f"{finding.source}: {finding.message}" for finding in report.findings]
 
     def test_consistent_release_passes(self) -> None:
