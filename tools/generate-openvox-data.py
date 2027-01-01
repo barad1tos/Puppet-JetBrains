@@ -1,8 +1,11 @@
-#!/usr/bin/env python3
 """Usage: python3 tools/generate-openvox-data.py /path/to/openvox"""
+
+from __future__ import annotations
+
 import os
 import re
 import sys
+from collections.abc import Sequence
 
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                    "src", "main", "resources", "openvox")
@@ -13,7 +16,7 @@ def clean(text, limit=600):
     text = text.replace("\\", "\\\\").replace("\t", " ")
     if len(text) > limit:
         cut = text[:limit].rsplit(" ", 1)[0]
-        text = cut + "…"
+        text = f"{cut}…"
     return text
 
 
@@ -36,7 +39,7 @@ def leading_comment(lines, index):
     for line in out:
         if not line and summary:
             break
-        if line.startswith("@") or line.startswith("```"):
+        if line.startswith(("@", "```")):
             break
         summary.append(line)
     return " ".join(summary)
@@ -49,6 +52,43 @@ RETURN_TYPE = re.compile(r"^\s*return_type\s+(['\"])(?P<type>.+?)\1")
 DISPATCH = re.compile(r"^\s*dispatch\s+:(?P<name>\w+)\s+do")
 
 
+def render_parameter(param: re.Match[str]) -> str:
+    kind = param[1]
+    rendered = f"{param['type']} ${param['name']}"
+    if "repeated" in kind:
+        rendered = f"*{rendered}"
+    return f"[{rendered}]" if kind.startswith("optional") else rendered
+
+
+def dispatch_signatures(lines: list[str]) -> tuple[list[str], str]:
+    dispatches: list[list[str]] = []
+    returns = ""
+    for line in lines:
+        if DISPATCH.match(line):
+            dispatches.append([])
+        elif not dispatches:
+            continue
+        elif param := PARAM.match(line):
+            dispatches[-1].append(render_parameter(param))
+        elif BLOCK_PARAM.match(line):
+            dispatches[-1].append("&block")
+        elif found := RETURN_TYPE.match(line):
+            returns = found["type"]
+    return [", ".join(params) for params in dispatches], returns
+
+
+def parse_modern_function(lines: list[str]) -> tuple[str, list[str], str, str] | None:
+    for index, line in enumerate(lines):
+        if "Puppet::Functions.create_function" not in line:
+            continue
+        match = re.search(r"create_function\(\s*:'?([\w:]+)'?", line)
+        if not match:
+            return None
+        signatures, returns = dispatch_signatures(lines[index:])
+        return match[1], signatures, returns, leading_comment(lines, index)
+    return None
+
+
 def modern_functions(root):
     directory = os.path.join(root, "lib", "puppet", "functions")
     for name in sorted(os.listdir(directory)):
@@ -56,47 +96,9 @@ def modern_functions(root):
             continue
         path = os.path.join(directory, name)
         with open(path, encoding="utf-8", errors="replace") as handle:
-            lines = handle.readlines()
-
-        create = next((i for i, l in enumerate(lines)
-                       if "Puppet::Functions.create_function" in l), None)
-        if create is None:
-            continue
-        match = re.search(r"create_function\(\s*:'?([\w:]+)'?", lines[create])
-        if not match:
-            continue
-        function = match.group(1)
-        doc = leading_comment(lines, create)
-
-        signatures, current, returns = [], None, ""
-        for line in lines[create:]:
-            dispatch = DISPATCH.match(line)
-            if dispatch:
-                if current is not None:
-                    signatures.append(", ".join(current))
-                current = []
-                continue
-            if current is None:
-                continue
-            param = PARAM.match(line)
-            if param:
-                optional = param.group(1).startswith("optional")
-                repeated = "repeated" in param.group(1)
-                rendered = "%s $%s" % (param.group("type"), param.group("name"))
-                if repeated:
-                    rendered = "*" + rendered
-                current.append("[%s]" % rendered if optional else rendered)
-                continue
-            if BLOCK_PARAM.match(line):
-                current.append("&block")
-                continue
-            found = RETURN_TYPE.match(line)
-            if found:
-                returns = found.group("type")
-        if current is not None:
-            signatures.append(", ".join(current))
-
-        yield function, [s for s in signatures if s is not None], returns, doc
+            function = parse_modern_function(handle.readlines())
+        if function is not None:
+            yield function
 
 
 LEGACY = re.compile(r"newfunction\(\s*:(?P<name>\w+)\s*(?P<rest>.*)")
@@ -115,13 +117,10 @@ def legacy_functions(root):
         if not match:
             continue
         doc = ""
-        doc_match = re.search(r":doc\s*=>\s*<<-?['\"]?(\w+)['\"]?\n(.*?)\n\s*\1", text, re.S)
-        if doc_match:
-            doc = doc_match.group(2)
-        else:
-            inline = re.search(r":doc\s*=>\s*(['\"])(.*?)\1", text, re.S)
-            if inline:
-                doc = inline.group(2)
+        if doc_match := re.search(r":doc\s*=>\s*<<-?['\"]?(\w+)['\"]?\n(.*?)\n\s*\1", text, re.DOTALL):
+            doc = doc_match[2]
+        elif inline := re.search(r":doc\s*=>\s*(['\"])(.*?)\1", text, re.DOTALL):
+            doc = inline[2]
         yield match.group("name"), [""], "", doc
 
 
@@ -136,20 +135,17 @@ DESC_HEREDOC = re.compile(r"^\s*desc\s+<<[-~]?['\"]?(?P<tag>\w+)['\"]?")
 
 def read_desc(lines, start):
     line = lines[start]
-    inline = DESC_INLINE.match(line)
-    if inline:
-        return inline.group("text")
+    if inline := DESC_INLINE.match(line):
+        return inline["text"]
 
-    heredoc = DESC_HEREDOC.match(line)
-    if heredoc:
+    if heredoc := DESC_HEREDOC.match(line):
         tag, collected, cursor = heredoc.group("tag"), [], start + 1
         while cursor < len(lines) and lines[cursor].strip() != tag:
             collected.append(lines[cursor])
             cursor += 1
         return " ".join(collected)
 
-    opened = DESC_OPEN.match(line)
-    if opened:
+    if opened := DESC_OPEN.match(line):
         quote = opened.group("quote")
         collected, cursor = [opened.group("text")], start + 1
         while cursor < len(lines) and quote not in lines[cursor]:
@@ -165,48 +161,43 @@ def read_desc(lines, start):
 NEWVALUE = re.compile(r"^\s*newvalue\(\s*:(?P<value>\w+)")
 
 
+def attribute_details(lines: list[str], index: int, *, include_newvalues: bool) -> tuple[list[str], str]:
+    desc = ""
+    values = []
+    for offset in range(index + 1, min(index + 120, len(lines))):
+        line = lines[offset]
+        if ATTRIBUTE.match(line):
+            break
+        desc = desc or read_desc(lines, offset)
+        if include_newvalues and (allowed := NEWVALUES.match(line)):
+            values.extend(re.findall(r":(\w+)", allowed["values"]))
+        if single := NEWVALUE.match(line):
+            values.append(single["value"])
+    return list(dict.fromkeys(values)), desc
+
+
+ATTRIBUTE_KINDS = {
+    "newparam": "parameter",
+    "newproperty": "property",
+    "newmetaparam": "metaparameter",
+    "newcheck": "parameter",
+}
+ENSURABLE = re.compile(r"^\s*(?:[\w:.()]*\.)?ensurable\s+do")
+
+
 def attributes_in(lines):
     attributes = []
-    index = 0
-    while index < len(lines):
-        attribute = ATTRIBUTE.match(lines[index])
+    for index, line in enumerate(lines):
+        attribute = ATTRIBUTE.match(line)
         if attribute:
-            attr_name = attribute.group("name")
-            kind = {"newparam": "parameter",
-                    "newproperty": "property",
-                    "newmetaparam": "metaparameter", "newcheck": "parameter"}[attribute.group("kind")]
-            desc, values = "", []
-            depth = index + 1
-            while depth < len(lines) and depth < index + 120:
-                line = lines[depth]
-                if ATTRIBUTE.match(line):
-                    break
-                if not desc:
-                    desc = read_desc(lines, depth)
-                allowed = NEWVALUES.match(line)
-                if allowed:
-                    values += re.findall(r":(\w+)", allowed.group("values"))
-                single = NEWVALUE.match(line)
-                if single:
-                    values.append(single.group("value"))
-                depth += 1
-            attributes.append((attr_name, kind, list(dict.fromkeys(values)), desc))
-            index += 1
+            name = attribute["name"]
+            kind = ATTRIBUTE_KINDS[attribute["kind"]]
+        elif ENSURABLE.match(line):
+            name, kind = "ensure", "property"
+        else:
             continue
-
-        if re.match(r"^\s*(?:[\w:.()]*\.)?ensurable\s+do", lines[index]):
-            desc, values, depth = "", [], index + 1
-            while depth < len(lines) and depth < index + 120:
-                if ATTRIBUTE.match(lines[depth]):
-                    break
-                if not desc:
-                    desc = read_desc(lines, depth)
-                single = NEWVALUE.match(lines[depth])
-                if single:
-                    values.append(single.group("value"))
-                depth += 1
-            attributes.append(("ensure", "property", list(dict.fromkeys(values)), desc))
-        index += 1
+        values, desc = attribute_details(lines, index, include_newvalues=attribute is not None)
+        attributes.append((name, kind, values, desc))
     return attributes
 
 
@@ -224,9 +215,8 @@ def resource_types(root):
         type_name = found.group("name")
 
         type_doc = ""
-        doc_match = re.search(r"@doc\s*=\s*(['\"])(.*?)\1", text, re.S)
-        if doc_match:
-            type_doc = doc_match.group(2)
+        if doc_match := re.search(r"@doc\s*=\s*(['\"])(.*?)\1", text, re.DOTALL):
+            type_doc = doc_match[2]
 
         attributes = attributes_in(lines)
 
@@ -239,7 +229,9 @@ def resource_types(root):
                     attributes += attributes_in(handle.readlines())
 
         providers = os.path.join(root, "lib", "puppet", "provider", type_name)
-        if os.path.isdir(providers) and not any(a[0] == "provider" for a in attributes):
+        if os.path.isdir(providers) and all(
+            a[0] != "provider" for a in attributes
+        ):
             attributes.append(("provider", "parameter", [], "The backend used to manage this resource."))
         yield type_name, type_doc, attributes
 
@@ -254,10 +246,9 @@ def metaparameters(root):
             continue
         desc = ""
         for offset in range(index + 1, min(index + 60, len(lines))):
-            desc = read_desc(lines, offset)
-            if desc:
+            if desc := read_desc(lines, offset):
                 break
-        yield found.group("name"), desc
+        yield found["name"], desc
 
 
 def data_types(root):
@@ -267,7 +258,7 @@ def data_types(root):
         if not name.endswith(".rb"):
             continue
         with open(os.path.join(directory, name), encoding="utf-8", errors="replace") as handle:
-            names.update(re.findall(r"^\s*class P(\w+?)Type\b", handle.read(), re.M))
+            names.update(re.findall(r"^\s*class P(\w+?)Type\b", handle.read(), re.MULTILINE))
     skip = {"Abstract", "AbstractTimeData", "Meta", "Anonymous", "TypeWithContained",
             "Nested", "TypeReference", "TypeAlias", "TypeSet", "Object", "ObjectTypeExtension"}
     extras = {"Deferred", "Error", "RichData", "Target"}
@@ -319,14 +310,13 @@ DATA_TYPE_DOCS = {
 }
 
 
-def write(name, rows):
+def write(name: str, rows: Sequence[Sequence[str]]) -> None:
     os.makedirs(OUT, exist_ok=True)
     path = os.path.join(OUT, name)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("# Generated by tools/generate-openvox-data.py from the OpenVox sources.\n")
-        for row in rows:
-            handle.write("\t".join(row) + "\n")
-    print("%-22s %4d rows" % (name, len(rows)))
+        handle.writelines("\t".join(row) + "\n" for row in rows)
+    print(f"{name:<22} {len(rows):4d} rows")
 
 
 def compatible_function(name, signatures, doc):

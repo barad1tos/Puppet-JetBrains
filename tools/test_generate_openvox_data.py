@@ -9,6 +9,35 @@ spec.loader.exec_module(generator)
 
 
 class FunctionCompatibilityTest(unittest.TestCase):
+    def test_function_without_dispatch_is_distinct_from_missing_declaration(self):
+        self.assertIsNone(generator.parse_modern_function(["# No declaration"]))
+        lines = ["# Read a value.", "Puppet::Functions.create_function(:read) do", "end"]
+        self.assertEqual(generator.parse_modern_function(lines), ("read", [], "", "Read a value."))
+
+    def test_dispatches_preserve_empty_signatures_and_parameter_modifiers(self):
+        source = """# Look up a value.
+# @param key
+Puppet::Functions.create_function(:lookup) do
+  dispatch :no_args do
+  end
+  dispatch :lookup do
+    required_param 'String', :key
+    optional_param 'Integer', :limit
+    optional_repeated_param 'String', :defaults
+    required_block_param
+    return_type 'Array'
+  end
+end
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            functions = pathlib.Path(directory) / "lib/puppet/functions"
+            functions.mkdir(parents=True)
+            (functions / "lookup.rb").write_text(source, encoding="utf-8")
+            result = list(generator.modern_functions(directory))
+
+        signature = "String $key, [Integer $limit], [*String $defaults], &block"
+        self.assertEqual(result, [("lookup", ["", signature], "Array", "Look up a value.")])
+
     def test_shared_signature_precedes_openvox8_encoding_overload(self):
         shared = "String $target, String $pattern, String $replacement, [String $flags]"
         legacy = shared + ", [Enum['N','E','S','U'] $encoding]"
@@ -24,6 +53,28 @@ class FunctionCompatibilityTest(unittest.TestCase):
 
 
 class AttributeExtractionTest(unittest.TestCase):
+    def test_ensurable_collects_single_values_until_the_next_attribute(self):
+        lines = """ensurable do
+  desc "State."
+  newvalue(:present)
+  newvalue(:absent)
+  newvalue(:present)
+  newvalues(:ignored)
+end
+newproperty(:mode) do
+  desc "Mode."
+  newvalues(:read, :write)
+  newvalue(:read)
+end
+""".splitlines()
+        self.assertEqual(
+            generator.attributes_in(lines),
+            [
+                ("ensure", "property", ["present", "absent"], "State."),
+                ("mode", "property", ["read", "write"], "Mode."),
+            ],
+        )
+
     def test_exec_checks_and_parenthesis_free_parameters(self):
         lines = '''newcheck(:creates) do
   desc "Skip when the file exists."

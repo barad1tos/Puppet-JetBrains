@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """CLI-boundary tests for verify-plugin-verifier.py."""
 
 from __future__ import annotations
